@@ -15,14 +15,15 @@
 __global__ void attention_forward_kernel(float* out, const float* q, const float* k,
 const float* v, int B, int T, int NH, int HS) {
     {
+        int b = blockIdx.z * blockDim.z + threadIdx.z;
+        int h = blockIdx.y * blockDim.y + threadIdx.y;
+        int t = blockIdx.x * blockDim.x + threadIdx.x;
         int C = NH * HS;
-        float scale = 1.0f / std::sqrt(static_cast<float>(HS));
-        float* scores = (float*)malloc(sizeof(float) * (size_t)T); // reused per (b,h,t)
-        for (int b = 0; b < B; b++) {
-            for (int h = 0; h < NH; h++) {
-                for (int t = 0; t < T; t++) {
+        float scale = rsqrtf(static_cast<float>(HS));
+        float* scores = (float*)malloc(sizeof(float) * (size_t)T);
+        if (b >= B || h >= NH || t >= T) return;
                     const float* qt = q + ((size_t)b * T + t) * C + (size_t)h * HS;
-
+        if (scores == nullptr) return;
                     float maxv = -1e30f;
                     for (int t2 = 0; t2 <= t; t2++) {
                         const float* kt2 = k + ((size_t)b * T + t2) * C + (size_t)h * HS;
@@ -47,9 +48,6 @@ const float* v, int B, int T, int NH, int HS) {
                         float w = scores[t2];
                         for (int s = 0; s < HS; s++) ot[s] += w * vt2[s];
                     }
-                }
-            }
-        }
         free(scores);
     }
 }
