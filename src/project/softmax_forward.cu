@@ -35,7 +35,9 @@ __device__ __forceinline__ static float sm_block_reduce_max(float val, float* sm
     if (warp == 0) total = sm_warp_reduce_max(total);
     if (tid == 0) smem[0] = total;
     __syncthreads();
-    return smem[0];
+    const float res = smem[0];
+    __syncthreads();
+    return res;
 }
 
 __device__ __forceinline__ static float sm_block_reduce_sum(float val, float* smem) {
@@ -50,7 +52,9 @@ __device__ __forceinline__ static float sm_block_reduce_sum(float val, float* sm
     if (warp == 0) total = sm_warp_reduce_sum(total);
     if (tid == 0) smem[0] = total;
     __syncthreads();
-    return smem[0];
+    const float res = smem[0];
+    __syncthreads();
+    return res;
 }
 
 __global__ static void softmax_forward_kernel(float* __restrict__ out,

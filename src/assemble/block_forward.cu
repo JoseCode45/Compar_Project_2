@@ -632,7 +632,11 @@ static void run_gpu(int version, const Params &h, float *out) {
         CUDA_CHECK(cudaStreamBeginCapture(streams[0], cudaStreamCaptureModeGlobal));
         gpu_forward_v3(cublas[0], streams[0], d, b);
         CUDA_CHECK(cudaStreamEndCapture(streams[0], &graph));
+#if CUDART_VERSION >= 12000
         CUDA_CHECK(cudaGraphInstantiate(&graph_exec, graph, 0));
+#else
+        CUDA_CHECK(cudaGraphInstantiate(&graph_exec, graph, nullptr, nullptr, 0));
+#endif
     }
 
     cudaEvent_t start, stop;

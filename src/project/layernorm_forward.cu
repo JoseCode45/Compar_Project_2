@@ -34,7 +34,9 @@ __device__ __forceinline__ static float block_reduce_sum(float val, float* smem)
     if (warp == 0) total = warp_reduce_sum(total);
     if (tid == 0) smem[0] = total;
     __syncthreads();
-    return smem[0];
+    const float res = smem[0];
+    __syncthreads();
+    return res;
 }
 
 __global__ static void layernorm_forward_kernel(float* __restrict__ out,
