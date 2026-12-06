@@ -2,9 +2,7 @@
 //
 // Dumps small, fixed-seed random test cases and the reference
 // implementation's outputs for each op to validate/data/*.txt.
-// validate/verify_reference.py then independently recomputes each op
-// with numpy and compares against these dumped outputs. Run both with
-// `make validate` -- no CUDA toolkit or GPU required for this target.
+
 #include <cstdlib>
 #include <fstream>
 #include <iomanip>
@@ -35,9 +33,9 @@ int main(int argc, char* argv[]) {
     // ---- GELU / residual: flat vector of N=24 ----
     {
         int N = 24;
-        float *x = (float*) malloc(N * sizeof(float));
-        float *y = (float*) malloc(N * sizeof(float));
-        float *out = (float*) malloc(N * sizeof(float));
+        auto *x = static_cast<float *>(malloc(N * sizeof(float)));
+        auto *y = static_cast<float *>(malloc(N * sizeof(float)));
+        auto *out = static_cast<float *>(malloc(N * sizeof(float)));
         fill_random(x, N, -2.0f, 2.0f);
         fill_random(y, N, -2.0f, 2.0f);
 
@@ -56,10 +54,10 @@ int main(int argc, char* argv[]) {
     // ---- LayerNorm / Softmax: rows=4, C=6 ----
     {
         int rows = 4, C = 6, N = rows * C;
-        float *x = (float*) malloc(N * sizeof(float));
-        float *w = (float*) malloc(C * sizeof(float));
-        float *b = (float*) malloc(C * sizeof(float));
-        float *out = (float*) malloc(N * sizeof(float));
+        auto *x = static_cast<float *>(malloc(N * sizeof(float)));
+        auto *w = static_cast<float *>(malloc(C * sizeof(float)));
+        auto *b = static_cast<float *>(malloc(C * sizeof(float)));
+        auto *out = static_cast<float *>(malloc(N * sizeof(float)));
         fill_random(x, N, -2.0f, 2.0f);
         fill_random(w, C, 0.5f, 1.5f);
         fill_random(b, C, -0.5f, 0.5f);
@@ -81,10 +79,10 @@ int main(int argc, char* argv[]) {
     {
         int B = 2, T = 5, NH = 2, HS = 3, C = NH * HS;
         int N = B * T * C;
-        float *q = (float*) malloc(N * sizeof(float));
-        float *k = (float*) malloc(N * sizeof(float));
-        float *v = (float*) malloc(N * sizeof(float));
-        float *out = (float*)  malloc(N * sizeof(float));
+        auto *q = static_cast<float *>(malloc(N * sizeof(float)));
+        auto *k = static_cast<float *>(malloc(N * sizeof(float)));
+        auto *v = static_cast<float *>(malloc(N * sizeof(float)));
+        auto *out = static_cast<float *>(malloc(N * sizeof(float)));
         fill_random(q, N, -1.0f, 1.0f);
         fill_random(k, N, -1.0f, 1.0f);
         fill_random(v, N, -1.0f, 1.0f);
