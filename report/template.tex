@@ -1,98 +1,268 @@
-\documentclass[sigconf]{acmart}
+\documentclass[sigconf,nonacm]{acmart}
 \settopmatter{printacmref=false, printccs=false, printfolios=true}
 \renewcommand\footnotetextcopyrightpermission[1]{}
 
+\acmConference[CompPar '26]{Computa\c{c}\~ao Paralela (CompPar 2026/27)}{December 2026}{FCT NOVA, Caparica, Portugal}
 
-\usepackage{booktabs} % For formal tables
-
-
-
+\usepackage{booktabs}
+\usepackage{tikz}
+\sloppy
 
 \begin{document}
-\title{SIG Proceedings Paper in LaTeX Format}
+\title{GPU-Accelerated Transformer Inference in CUDA}
 
+\author{Jo\~ao Silva}
+\email{p212794@campus.fct.unl.pt}
 
-\author{Firstname Lastname}
-\email{email@domain.com}
-
-\author{Firstname Lastname}
-\email{email@domain.com}
-
+\author{Jos\'e Manuel Fernandes Pisco}
+\email{p212228@campus.fct.unl.pt}
 
 \begin{abstract}
-This paper provides a sample of a \LaTeX\ document which conforms,
-somewhat loosely, to the formatting guidelines for
-ACM SIG Proceedings.\footnote{This is an abstract footnote}
+Getting a CUDA kernel to pass correctness tests is only the first step; making a full transformer block run fast requires understanding where the GPU spends its time and how data moves through the memory hierarchy. In this report, we implement, validate, and optimize the forward pass of a pre-LayerNorm, GPT-2-style causal transformer block ($B=8$, $T=128$, $C=256$, $4$ attention heads, feed-forward width $1024$). Starting from a sequential CPU reference and naive baseline kernels, we use the CUDA Occupancy Calculator, compiler resource reports, and stage-level timing to guide optimizations across all five kernels and the assembled pipeline: 16-byte vector loads, warp-shuffle and online single-pass reductions, shared-memory tiling for causal self-attention, kernel fusion, zero-copy interleaved QKV reads, intermediate buffer reuse, non-blocking streams, and CUDA Graphs. On an NVIDIA GeForce RTX 4060 Laptop GPU, these steps cut end-to-end forward-pass time from $302.55\text{ ms}$ on the CPU and $3.17\text{ ms}$ in our baseline GPU pipeline down to $0.45\text{ ms}$---a $7.03\times$ speedup over the baseline GPU version and $671.3\times$ over the CPU---while cutting intermediate device memory usage nearly in half ($19\text{ MiB}$ to $10\text{ MiB}$).
 \end{abstract}
 
-% We no longer use \terms command
-%\terms{Theory}
-
-\keywords{ACM proceedings}
-
+\keywords{CUDA, Transformer Inference, Shared-Memory Tiling, Warp Reductions, Kernel Fusion, CUDA Graphs}
 
 \maketitle
+\renewcommand{\shortauthors}{J. Silva and J. Pisco}
 
-\section{Section}
+\section{Introduction}
+Transformer models are the backbone of modern large language models and a natural fit for GPU acceleration because their forward pass repeats identical operations across batches, sequence tokens, and attention heads. In this project, we accelerate a single pre-LayerNorm (pre-LN), GPT-2-style causal transformer block using the reference model sizes ($B=8$, $T=128$, $C=256$, $NH=4$ with head size $HS=64$, and feed-forward hidden dimension $FFN=1024$, giving $\text{rows}=B\times T=1024$ token vectors).
 
-Refer to \verb|acmart.pdf| \cite{veytsmanlatex} (\url{https://www.ctan.org/pkg/acmart}, \url{http://www.acm.org/publications/proceedings-template}) for additional examples and instructions.
+The forward pass chains dense matrix multiplications (handled by the provided cuBLAS linear layer) with five operations that we implement and optimize in CUDA:
+\begin{enumerate}
+    \item \textbf{Elementwise operations:} GELU activation (GPT-2 $\tanh$ approximation) and residual additions.
+    \item \textbf{Row-wise reductions:} LayerNorm ($\epsilon = 10^{-5}$) and numerically stable Softmax.
+    \item \textbf{Causal multi-head self-attention:} scaled dot-product attention where each token can attend only to itself and earlier positions, with $O(T^2)$ work per head.
+\end{enumerate}
 
-\subsection{Subsection}
+Following the three-way comparison required by the assignment, we validate every kernel and pipeline version against the sequential CPU oracle and compare CPU reference, base CUDA (\textit{V1}), and optimized CUDA (\textit{V2}/\textit{V3} and pipeline \textit{V3}--\textit{V5}).
 
-Lorem ipsum dolor sit amet, consectetur adipiscing elit.
-Sed aliquam nisl turpis, sit amet mollis leo accumsan vel.
-Donec semper turpis dui, a porttitor lorem tincidunt id.
-Phasellus gravida, purus non faucibus euismod, lectus tortor maximus elit, vestibulum lobortis purus turpis non urna.
-Fusce feugiat lectus ut massa molestie, non interdum augue porta.
-Nunc dapibus odio nec neque cursus, ut lacinia velit rutrum.
-Duis tempor nulla velit, sed pellentesque nunc imperdiet ut.
-Phasellus eget hendrerit neque.
-Suspendisse aliquet nulla id sem aliquam aliquam sed a orci.
-Duis sem est, hendrerit nec porttitor sit amet, maximus sed nulla.
-Suspendisse et dictum massa.
-Morbi non diam nec orci sodales eleifend.
-Etiam eget finibus purus, a malesuada ipsum.
-Nullam ac nisi nec elit faucibus aliquet.
-Nulla feugiat velit sed sodales eleifend.
-Donec orci nulla, viverra et mi in, sagittis egestas urna.
+\section{Phase 1: Base Kernels and Profiling}
 
+\paragraph{Experimental Setup.}
+All benchmarks were run on a Linux laptop with a 12th Gen Intel Core i5-12500H CPU and an NVIDIA GeForce RTX 4060 Laptop GPU (Ada Lovelace, Compute Capability 8.9, 24 SMs, 1536 max threads/SM, 100 KB shared memory/SM, 32 MiB L2 cache, and 8 GiB GDDR6 with $256.03\text{ GB/s}$ theoretical DRAM bandwidth). Everything was built in Release mode (\texttt{-O3 -arch=sm\_89}) with CUDA 13.5 and GCC 16.2.1. Every kernel test and end-to-end run passes all CPU reference tolerance checks ($10^{-3}$, $10^{-4}$ for residual add, and $2\times 10^{-2}$ end-to-end) and passes NVIDIA \texttt{compute-sanitizer} (\texttt{memcheck}, \texttt{racecheck}, and \texttt{synccheck}) with zero errors and zero race hazards.
 
+\paragraph{Baseline Mapping and Early Bug Fixes.}
+Following the four-step parallel design method~\cite{paulino_compar} (decomposition, assignment, orchestration, mapping), our baseline (\textit{V1}) assigns one thread per element for GELU and residual addition, one thread per row for LayerNorm and Softmax, and one thread per $(b, h, t)$ query position for attention. While validating \textit{V1}, we caught and fixed two bugs that strongly affected correctness and baseline speed:
+\begin{itemize}
+    \item \textbf{Accidental double precision in GELU:} Using plain floating literals without \texttt{f} suffixes and standard \texttt{tanh} promoted the arithmetic to 64-bit doubles. On Ada Lovelace, FP64 has only $1/64$th the throughput of FP32~\cite{paulino_compar}, which made GELU take $0.586\text{ ms}$. Switching to single-precision math and the exact $\sqrt{2/\pi}$ constant cut runtime by $46\times$ to $0.0126\text{ ms}$.
+    \item \textbf{Attention indexing and heap allocation:} The initial attention kernel mixed 3D thread indices with a 1D launch grid, leaving $96.9\%$ of the output uncomputed and failing validation, while allocating the score array with device \texttt{malloc} per thread caused a $58.67\text{ ms}$ bottleneck. Moving to 1D thread decomposition and a fixed per-thread local score array (\texttt{MAX\_T = 256}) fixed correctness and reduced runtime to $2.62\text{ ms}$.
+\end{itemize}
 
-\subsubsection{Subsubsection}
+\paragraph{Thread-Block Sizing with the Occupancy Calculator.}
+Instead of keeping fixed arbitrary block sizes, we used the CUDA Occupancy Calculator API~\cite{cuda_best_practices,paulino_compar} and cached the selected block size once at startup so timed loops pay zero API overhead. On CC~8.9, an unconstrained occupancy query picks $768$ threads per block ($2 \times 768 = 1536$ threads/SM, $100\%$ theoretical occupancy). For large $1\text{M}$-element vectors (GELU and residual), capping the block size at $256$ (matching NVIDIA's 128--256 guideline) gives $4096$ blocks and slightly better scheduling than $768$ ($0.0204\text{ ms}$ vs.\ $0.0234\text{ ms}$ in sweeps).
 
-Integer eleifend quam et odio iaculis, at elementum augue aliquam.
-Ut eu nibh nec urna finibus semper fermentum id purus.
-Aliquam eu sollicitudin libero.
-Cras viverra elit congue erat pulvinar, vitae vehicula tortor interdum.
-Aliquam commodo mi sapien, ullamcorper egestas velit tempor nec.
-Quisque sapien velit, fringilla non vulputate nec, lacinia in dui.
-Nam vestibulum volutpat ante, eu sodales enim tincidunt vel.
-Ut mollis elit quis bibendum eleifend.
-In laoreet tortor non odio ultrices mollis.
-Curabitur volutpat et risus quis fermentum.
-Morbi laoreet ligula eget orci consectetur, in dictum ipsum efficitur.
-Mauris nec neque ultricies, efficitur elit id, hendrerit nibh.
-Interdum et malesuada fames ac ante ipsum primis in faucibus.
+However, for smaller grids like LayerNorm ($1024$ rows) and Softmax ($4096$ rows), launching $768$ threads per block creates only $2$ to $6$ blocks total---leaving $18$ to $22$ of the $24$ SMs completely idle! Figure~\ref{fig:block_sweep} shows this effect on LayerNorm V1: unconstrained $768$ threads/block takes $0.751\text{ ms}$, whereas capping the block size to preserve at least $2 \times \text{\#SMs}$ blocks chooses $32$ threads/block ($32$ blocks) and cuts runtime to $0.087\text{ ms}$ ($8.6\times$ faster). For causal attention ($4096$ threads), $256$ threads/block covers the full $T=128$ causal triangle uniformly within every block, avoiding tail load imbalance. Table~\ref{tab:v1_baseline} summarizes our tuned \textit{V1} baseline.
 
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=0.92cm, y=2.5cm, font=\footnotesize]
+  \draw[->] (0,0) -- (6.6,0);
+  \draw[->] (0,0) -- (0,0.92) node[above] {Time (ms)};
+  \foreach \y in {0, 0.25, 0.50, 0.75} {
+    \draw[gray!25, thin] (0,\y) -- (6.5,\y);
+    \node[left, gray!80!black] at (0,\y) {\y};
+  }
+  \fill[teal!75!black]   (0.35,0) rectangle (0.85,0.087); \node[above] at (0.6,0.087) {0.09}; \node[below] at (0.6,0) {32};
+  \fill[blue!60!black]   (1.25,0) rectangle (1.75,0.097); \node[above] at (1.5,0.097) {0.10}; \node[below] at (1.5,0) {64};
+  \fill[blue!60!black]   (2.15,0) rectangle (2.65,0.133); \node[above] at (2.4,0.133) {0.13}; \node[below] at (2.4,0) {128};
+  \fill[blue!60!black]   (3.05,0) rectangle (3.55,0.271); \node[above] at (3.3,0.271) {0.27}; \node[below] at (3.3,0) {256};
+  \fill[blue!60!black]   (3.95,0) rectangle (4.45,0.549); \node[above] at (4.2,0.549) {0.55}; \node[below] at (4.2,0) {512};
+  \fill[orange!85!black] (4.85,0) rectangle (5.35,0.751); \node[above] at (5.1,0.751) {0.75}; \node[below] at (5.1,0) {768*};
+  \fill[blue!60!black]   (5.75,0) rectangle (6.25,0.521); \node[above] at (6.0,0.521) {0.52}; \node[below] at (6.0,0) {1024};
+  \node[below] at (3.3, -0.22) {Thread-Block Size (768* = unconstrained Occupancy API)};
+\end{tikzpicture}
+\vspace{-0.15cm}
+\caption{LayerNorm V1 runtime ($1024$ rows) vs.\ thread-block size. Unconstrained $768$ leaves 22 of 24 SMs idle; grid-aware sizing ($32$) saturates all SMs ($8.6\times$ faster).}
+\label{fig:block_sweep}
+\vspace{-0.15cm}
+\end{figure}
 
+\begin{table}[t]
+\centering
+\caption{Phase 1 V1 baseline vs.\ CPU reference and tuned block sizes (clean Release, GTest shapes).}
+\label{tab:v1_baseline}
+\vspace{-0.15cm}
+\small
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Operation & Block (Grid) & CPU (ms) & V1 (ms) & Speedup \\
+\midrule
+GELU ($1\text{M}$)          & 256 (4096) & 4.4812 & 0.0126 & $355.7\times$ \\
+Residual ($1\text{M}$)      & 256 (4096) & 0.3301 & 0.0119 & $27.7\times$ \\
+LayerNorm ($1024{\times}256$) & 32 (32)  & 0.2720 & 0.0543 & $5.0\times$ \\
+Softmax ($4096{\times}128$) & 64 (64)    & 1.4950 & 0.1168 & $12.8\times$ \\
+Attention ($B{=}8,T{=}128$) & 256 (16)   & 6.2830 & 2.6219 & $2.4\times$ \\
+\midrule
+\textbf{Block Forward (V1)} & ---        & \textbf{302.55} & \textbf{3.1681} & \textbf{95.5$\times$} \\
+\bottomrule
+\end{tabular}
+\vspace{-0.15cm}
+\end{table}
 
-\paragraph{Paragraph}
+\paragraph{Baseline Bottleneck Profile.}
+Measuring each stage of the \textit{V1} pipeline individually (Figure~\ref{fig:stage_breakdown}) revealed that causal attention alone takes \textbf{85.8\%} of total GPU execution time ($2.18\text{ ms}$ out of $2.53\text{ ms}$ instrumented sum). By \textbf{Amdahl's Law}~\cite{amdahl1967}, optimizing attention is the main priority, while LayerNorm ($3.4\%$ across both layers) and the remaining elementwise stages ($1.2\%$) become noticeable only after attention is sped up.
 
-Nulla scelerisque id lectus a luctus.
-Curabitur quis dolor maximus, maximus erat ut, placerat justo.
-Donec auctor purus a lacus molestie maximus.
-Etiam porta ligula a quam mollis efficitur.
-Quisque vel sapien iaculis, pellentesque lorem nec, hendrerit lectus.
-Vestibulum egestas congue euismod.
-Praesent a tristique massa.
-Aliquam eget ante elit.
-Phasellus eget metus mi.
-Fusce nec rutrum mi.
-Pellentesque eu congue mi.
-Fusce eu ullamcorper est.
+\section{Phase 3: Kernel Optimizations}
+Following an iterative optimization methodology and the CUDA reduction case study~\cite{harris_reduction}, we kept every \textit{V1} baseline intact and added optimized \textit{V2} (and \textit{V3}) versions verified against both the CPU oracle and \textit{V1} (Table~\ref{tab:three_way_kernels}).
 
+\subsection{Elementwise Operations (GELU and Residual)}
+\textbf{(a) Bottleneck:} Both kernels do very little arithmetic per byte loaded and are limited by memory bandwidth and instruction throughput.
+\textbf{(b) Hypothesis:} Reading and writing four floats at once via 16-byte vector accesses (\texttt{float4}) will cut global memory transactions and index arithmetic by $4\times$.
+\textbf{(c) Change:} In \textit{V2}, each thread processes one aligned 4-float vector (falling back to a scalar tail if the length is not a multiple of four, or to \textit{V1} if pointers are unaligned).
+\textbf{(d) Result:} GELU improves from $0.0126\text{ ms}$ to $0.0085\text{ ms}$ ($1.48\times$) and residual addition improves from $0.0119\text{ ms}$ to $0.0088\text{ ms}$ ($1.35\times$). The gain is modest because the $8$--$12\text{ MiB}$ working sets already fit inside the RTX 4060's $32\text{ MiB}$ L2 cache, so kernel launch overhead takes a large share of the $8.5\text{ }\mu\text{s}$ runtime.
+
+\subsection{Reduction Operations (LayerNorm and Softmax)}
+\textbf{(a) Bottleneck:} In \textit{V1}, one thread handles an entire row sequentially, so adjacent threads in a warp read global memory with a stride of $C$ ($256$ or $128$ floats), breaking memory coalescing.
+\textbf{(b) Hypothesis:} Having all threads in a block (or warp) cooperate on a single row makes every global read and write coalesced, and warp-level shuffle instructions allow fast register-to-register reductions.
+\textbf{(c) Change (\textit{V2} and \textit{V3}):}
+\begin{itemize}
+    \item \textbf{V2 (Block-per-row):} Each block processes one row with coalesced accesses, reduces within warps using warp-shuffle-down intrinsics, and combines warp results through $128\text{ B}$ of shared memory. During verification, the race checker caught a subtle Write-After-Read (WAR) hazard: when two reductions ran back-to-back on the same shared buffer, warp~0 could overwrite the broadcast slot before slower warps finished reading the first reduction's result. Adding a second block barrier after reading the broadcast slot fixed the race cleanly.
+    \item \textbf{V3 (Warp-per-row and online Softmax):} To eliminate shared memory and block barriers altogether, \textit{V3} assigns one 32-thread warp per row using butterfly warp shuffles. LayerNorm \textit{V3} loads \texttt{float4} vectors into registers once and computes both mean and variance from registers. Softmax \textit{V3} uses a single-pass online algorithm that tracks the running maximum and normalizer together in registers (caching inputs for $C \le 256$), avoiding a second global read of the input row.
+\end{itemize}
+\textbf{(d) Result:} Block-per-row \textit{V2} cuts LayerNorm to $0.0119\text{ ms}$ ($4.6\times$) and Softmax to $0.0203\text{ ms}$ ($5.8\times$). Moving to warp-per-row \textit{V3} eliminates barrier overhead and reaches $0.0062\text{ ms}$ for LayerNorm ($8.76\times$ vs.\ V1) and $0.0134\text{ ms}$ for Softmax ($8.72\times$ vs.\ V1, $100\%$ occupancy).
+
+\subsection{Causal Multi-Head Attention}
+\textbf{(a) Bottleneck:} \textit{V1} spawns one thread per query, places a $1024\text{ B}$ score array in per-thread local memory (verified via compiler stats), and re-reads keys and values from global memory independently for every query ($2.62\text{ ms}$).
+\textbf{(b) Hypothesis:} Tiling keys and values into fast on-chip shared memory and reusing each tile across multiple query rows (with online softmax, as in FlashAttention~\cite{dao2022flashattention}) will eliminate the local-memory stack and cut global traffic dramatically.
+\textbf{(c) Change:} In \textit{V2}, each block handles $B_r=8$ query rows ($8$ warps, $256$ threads) for one batch-head pair, keeping each query vector and output accumulator in registers. Key and value tiles of $B_c=32$ tokens ($17,408\text{ B}$ dynamic shared memory) are loaded cooperatively once per tile with coalesced accesses and reused across all $8$ warps, skipping tiles past the causal diagonal. Each warp reduces $QK^T$ dot products with butterfly shuffles, updates its running online softmax with explicit warp-sync masks for Independent Thread Scheduling safety, and accumulates $PV$ with conflict-free shared-memory reads. A tile sweep over $B_r \in \{4, 8, 16\}$ confirmed $B_r=8$ gives the best occupancy ($66.7\%$, $4$ active blocks/SM) and lowest runtime ($B_r=4$ drops to $41.7\%$ occupancy due to shared memory limits).
+\textbf{(d) Result:} Local stack usage drops from $1024\text{ B}$ to $0\text{ B}$, and runtime drops from $2.6219\text{ ms}$ to $0.2052\text{ ms}$---a \textbf{$12.78\times$ speedup} over \textit{V1} ($30.6\times$ over CPU) with zero sanitizer hazards.
+
+\begin{table}[t]
+\centering
+\caption{Three-way kernel comparison (clean Release, GTest shapes).}
+\label{tab:three_way_kernels}
+\vspace{-0.15cm}
+\small
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+Kernel & CPU (ms) & V1 (ms) & Best Opt. (ms) & vs.\ V1 & vs.\ CPU \\
+\midrule
+GELU      & 4.4812 & 0.0126 & 0.0085 (V2) & $1.48\times$ & $527.2\times$ \\
+Residual  & 0.3301 & 0.0119 & 0.0088 (V2) & $1.35\times$ & $37.5\times$ \\
+LayerNorm & 0.2720 & 0.0543 & 0.0062 (V3) & $8.76\times$ & $43.9\times$ \\
+Softmax   & 1.4950 & 0.1168 & 0.0134 (V3) & $8.72\times$ & $111.6\times$ \\
+Attention & 6.2830 & 2.6219 & 0.2052 (V2) & $12.78\times$ & $30.6\times$ \\
+\bottomrule
+\end{tabular}
+\vspace{-0.15cm}
+\end{table}
+
+\section{Phase 2: Pipeline Optimization}
+To optimize the complete transformer block without altering the provided cuBLAS matrix multiplications, we built incremental pipeline versions \textit{V2} through \textit{V5} (Table~\ref{tab:pipeline} and Figure~\ref{fig:stage_breakdown}).
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[x=2.25cm, y=0.52cm, font=\footnotesize]
+  \foreach \x in {0, 0.5, 1.0, 1.5, 2.0, 2.5} {
+    \draw[gray!25, thin] (\x, 0.3) -- (\x, 3.8);
+    \node[below, gray!80!black] at (\x, 0.3) {\x};
+  }
+  \node[below] at (1.3, -0.3) {Forward Pass Stage Sum (ms)};
+
+  \node[left] at (0, 3.2) {\textbf{V1}};
+  \fill[blue!65!black] (0, 2.95) rectangle (2.1752, 3.45);
+  \fill[orange!85!black] (2.1752, 2.95) rectangle (2.4120, 3.45);
+  \fill[teal!70!black] (2.4120, 2.95) rectangle (2.5340, 3.45);
+  \node[right] at (2.54, 3.2) {2.53 ms (Attn 85.8\%)};
+
+  \node[left] at (0, 2.0) {\textbf{V2}};
+  \fill[blue!65!black] (0, 1.75) rectangle (0.2054, 2.25);
+  \fill[orange!85!black] (0.2054, 1.75) rectangle (0.5001, 2.25);
+  \fill[teal!70!black] (0.5001, 1.75) rectangle (0.5597, 2.25);
+  \node[right] at (0.57, 2.0) {0.56 ms (Attn 36.7\%, cuBLAS 52.7\%)};
+
+  \node[left] at (0, 0.8) {\textbf{V3}};
+  \fill[blue!65!black] (0, 0.55) rectangle (0.1440, 1.05);
+  \fill[orange!85!black] (0.1440, 0.55) rectangle (0.4391, 1.05);
+  \fill[teal!70!black] (0.4391, 0.55) rectangle (0.4704, 1.05);
+  \node[right] at (0.48, 0.8) {0.47 ms (Attn 30.6\%, cuBLAS 62.7\%)};
+
+  \fill[blue!65!black] (0.0, 3.95) rectangle (0.12, 4.20);
+  \node[right] at (0.14, 4.08) {Attention};
+  \fill[orange!85!black] (0.85, 3.95) rectangle (0.97, 4.20);
+  \node[right] at (0.99, 4.08) {cuBLAS GEMMs (fixed)};
+  \fill[teal!70!black] (2.15, 3.95) rectangle (2.27, 4.20);
+  \node[right] at (2.29, 4.08) {LN / GELU / Res / Split};
+\end{tikzpicture}
+\vspace{-0.15cm}
+\caption{Per-stage GPU time breakdown across V1, V2, and V3 (20-pass average). In V3, fixed cuBLAS GEMMs make up $62.7\%$ of total runtime.}
+\label{fig:stage_breakdown}
+\vspace{-0.15cm}
+\end{figure}
+
+\begin{table}[t]
+\centering
+\caption{End-to-end transformer block forward pass ($B=8, T=128, C=256$; CPU = $302.55\text{ ms}$).}
+\label{tab:pipeline}
+\vspace{-0.15cm}
+\small
+\begin{tabular}{@{}lcrrrr@{}}
+\toprule
+Ver. & Buffers (MiB) & Time (ms) & Max Diff & vs.\ V1 & vs.\ CPU \\
+\midrule
+V1 & 13 (19 MiB) & 3.1681 & $7.39{\times}10^{-6}$ & $1.00\times$ & $95.5\times$ \\
+V2 & 13 (19 MiB) & 0.5454 & $9.06{\times}10^{-6}$ & $5.81\times$ & $554.7\times$ \\
+V3 &  5 (10 MiB) & 0.4571 & $8.58{\times}10^{-6}$ & $6.93\times$ & $661.9\times$ \\
+V4 &  5 (10 MiB) & 0.4635 & $9.06{\times}10^{-6}$ & $6.84\times$ & $652.7\times$ \\
+\textbf{V5} & \textbf{5 (10 MiB)} & \textbf{0.4507} & $\mathbf{8.58{\times}10^{-6}}$ & \textbf{7.03$\times$} & \textbf{671.3$\times$} \\
+\bottomrule
+\end{tabular}
+\vspace{-0.15cm}
+\end{table}
+
+\paragraph{V2: Plugging in Phase 3 Kernels.}
+Using our optimized kernels inside the baseline 13-buffer pipeline drops end-to-end runtime immediately from $3.1681\text{ ms}$ to $0.5454\text{ ms}$ ($5.81\times$). At this point, attention drops to $36.7\%$ of the runtime while the four cuBLAS projections account for $52.7\%$, and the three 2D device copies that split the QKV tensor take $0.014\text{ ms}$ ($2.4\%$).
+
+\paragraph{V3: Zero-Copy Interleaved QKV, Fusion, and Buffer Reuse.}
+Moving the pipeline onto a non-blocking CUDA stream (with pinned host buffers and async transfers for setup/teardown), \textit{V3} removes redundant launches, copies, and memory allocations:
+\begin{itemize}
+    \item \textbf{Zero-copy QKV and specialized attention:} By specializing the tiled attention kernel for $HS=64$ with \texttt{float4} key/value loads and a $3C$ row stride, attention reads directly from the interleaved QKV buffer. This eliminates all three 2D split copies and reduces register pressure from $64$ to $40$ registers/thread, cutting attention time from $0.205\text{ ms}$ down to $0.144\text{ ms}$.
+    \item \textbf{Residual + LayerNorm fusion:} Fusing the first residual addition with the second LayerNorm computes the sum and normalizes directly from registers, saving one kernel launch and one global read of the residual tensor ($0.018\text{ ms} \to 0.0088\text{ ms}$).
+    \item \textbf{In-place GELU and buffer reuse:} Running GELU in place on the feed-forward buffer and reusing non-overlapping buffers cuts intermediate GPU workspace from $13$ buffers ($19\text{ MiB}$) down to $5$ buffers ($10\text{ MiB}$, a $47.4\%$ reduction).
+\end{itemize}
+Together, \textit{V3} reduces total forward-pass time by $16.2\%$ over \textit{V2} to $0.4571\text{ ms}$ ($6.93\times$ over \textit{V1}).
+
+\paragraph{V4 (Multi-Stream Q/K/V) and V5 (CUDA Graphs).}
+In \textit{V4}, we split the QKV projection into three separate $C$-wide linear calls across three non-blocking streams synchronized with CUDA events, allowing $Q$, $K$, and $V$ to overlap without 2D split copies. However, \textit{V4} ($0.4635\text{ ms}$) performs similarly to \textit{V3} ($0.4571\text{ ms}$): a single $3C$-wide GEMM already saturates all 24 SMs with better efficiency and avoids extra cuBLAS launches and event syncs. In \textit{V5}, capturing the 9-node \textit{V3} pipeline into a CUDA Graph~\cite{cuda_programming_guide} and replaying it with one launch reaches $0.4507\text{ ms}$ ($7.03\times$ over \textit{V1}, $671.3\times$ over CPU); the gain over \textit{V3} is small because $\approx 450\text{ }\mu\text{s}$ of async GPU work already hides CPU launch latency, though graph replay frees the host thread.
+
+\section{Discussion and Conclusion}
+\paragraph{Remaining Bottlenecks and Limitations.}
+In our final pipeline, fixed cuBLAS matrix multiplications take $62.7\%$ of GPU time ($0.295\text{ ms}$) and tiled attention takes $30.6\%$ ($0.144\text{ ms}$), while LayerNorm, GELU, and residual addition combined take under $7\%$ ($0.031\text{ ms}$). One limitation of our RTX 4060 setup is its $32\text{ MiB}$ L2 cache, which holds the $1$--$12\text{ MiB}$ tensors on chip and compresses the visible gain of \texttt{float4} vectorization compared to a smaller-L2 GPU. Also, since \texttt{nvprof} does not support Ada Lovelace GPUs, we relied on \texttt{ptxas} compiler reports, Occupancy API metrics, \texttt{cudaEvent} stage timings, and \texttt{compute-sanitizer}. With more time, the next wins would come from FP16 Tensor Cores and longer sequences ($T=512$--$1024$), where $O(T^2)$ attention dominates cuBLAS.
+
+\paragraph{Conclusion.}
+By fixing precision and memory bugs, tuning block sizes for full SM saturation, optimizing reductions and attention with warp shuffles and shared-memory tiling, and eliminating copies and extra launches via fusion and buffer reuse, we sped up the transformer block from $302.55\text{ ms}$ (CPU) and $3.1681\text{ ms}$ (\textit{V1}) to $0.4507\text{ ms}$ (\textit{V5})---a \textbf{$7.03\times$} GPU speedup and \textbf{$671.3\times$} total speedup while nearly halving intermediate memory usage.
+
+\clearpage
+\section*{Extra Page: Bibliography, Acknowledgements \& Contributions}
 
 \bibliographystyle{acm}
 \bibliography{refs}
+
+\section*{Acknowledgements}
+We thank Prof.\ Herv\'e Paulino for the starter codebase, CPU reference oracle, and course materials in \textit{Computa\c{c}\~ao Paralela} (FCT NOVA).
+
+\paragraph{Use of AI Tools.}
+In line with the assignment guidelines, AI assistants were used to help audit code for race conditions, automate benchmark sweeps, and format the \LaTeX\ tables and TikZ charts. All CUDA kernels, pipeline optimizations, sanitizer runs, and performance measurements were compiled, executed, and verified on our local NVIDIA RTX 4060 GPU.
+
+\section*{Individual Contributions}
+All benchmark numbers reported in this document were collected on Jo\~ao Silva's local NVIDIA RTX 4060 machine, with the overall project work divided equally as follows:
+\begin{table}[h]
+\centering
+\small
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}lcp{3.6cm}@{}}
+\toprule
+\textbf{Member} & \textbf{Share} & \textbf{Main Responsibilities} \\
+\midrule
+Jo\~ao Silva & 50\% & Phase 1 bug fixes and Occupancy API tuning, Phase 3 (\textit{V2}/\textit{V3}) and Phase 2 (\textit{V3}--\textit{V5}) optimizations, \texttt{compute-sanitizer} verification, all RTX 4060 benchmarks, and report drafting. \\
+Jos\'e Manuel Fernandes Pisco & 50\% & Initial repository setup, Phase 1 baseline kernel drafts (\textit{V1}) across all five operations, baseline validation, and report review. \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section*{Comments and Suggestions}
+Having the CPU reference oracle and standalone Google Test harnesses made iterative optimization safe and fast: every change from naive \textit{V1} to fused \textit{V3}/CUDA Graphs could be validated in seconds. Running \texttt{compute-sanitizer} (\texttt{racecheck} and \texttt{synccheck}) was also especially valuable, as it caught a subtle shared-memory WAR race in our block-level reductions that normal test runs had masked.
 
 \end{document}
